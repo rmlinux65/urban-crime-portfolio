@@ -82,12 +82,7 @@ def fetch_daily_aggregates_window(cfg, win_start, win_end):
         select_expr = f"year1, month1, day1, {of} AS offense_desc, count(*) AS cnt"
         group_expr = f"year1, month1, day1, {of}"
         order_expr = "year1 ASC, month1 ASC, day1 ASC"
-        start_yr = int(win_start[:4])
-        end_yr = int(win_end[:4])
-        where_expr = (
-            f"year1 >= '{start_yr}' AND year1 <= '{end_yr}' "
-            f"AND {df} >= '{win_start}T00:00:00' AND {df} <= '{win_end}T23:59:59'"
-        )
+        where_expr = f"{df} >= '{win_start}T00:00:00' AND {df} <= '{win_end}T23:59:59'"
     elif cfg["has_flags"]:
         select_expr = (
             f"date_trunc_ymd({df}) AS inc_date, "
