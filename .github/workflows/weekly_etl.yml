@@ -1,0 +1,35 @@
+name: Weekly Urban Crime ETL
+
+on:
+  schedule:
+    # Runs every Monday at 6:00 AM Central Time (12:00 UTC)
+    # Using a non-:00 minute (e.g., 17) avoids GitHub's top-of-hour queue delays
+    - cron: '17 12 * * 1'
+  # Lets you click "Run workflow" manually anytime to test
+  workflow_dispatch:
+
+jobs:
+  load-neon:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run weekly ETL into Neon
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          python seed_date_and_moon.py
+          # Add your next scripts here as we build them:
+          # python load_weather.py
+          # python load_crime.py
+          # python load_response_times.py
