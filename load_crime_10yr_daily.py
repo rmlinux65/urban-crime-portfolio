@@ -108,6 +108,7 @@ def fetch_daily_aggregates_window(cfg, win_start, win_end):
         select_expr = f"year1, month1, day1, {of} AS offense_desc, count(*) AS cnt"
         group_expr = f"year1, month1, day1, {of}"
         order_expr = "year1 ASC, month1 ASC, day1 ASC"
+        # Filter directly on date1 using ISO date prefix (works for both text & timestamp)
         where_expr = f"{df} >= '{win_start}T00:00:00' AND {df} <= '{win_end}T23:59:59'"
     elif cfg["has_flags"]:
         select_expr = (
@@ -257,6 +258,10 @@ with psycopg.connect(DATABASE_URL) as conn:
                 (city_id,),
             )
             city_rows, city_max = cur.fetchone()
+
+            if city_rows == 0:
+                sample = get_with_retry(cfg["url"], {"$limit": 1}, f"{cfg['name']} diagnostic sample")
+                print(f"  DIAGNOSTIC: {cfg['name']} returned 0 rows! Sample record: {sample}")
 
             cur.execute(
                 """
