@@ -1,4 +1,5 @@
 import os
+import time
 import datetime as dt
 import requests
 import psycopg
@@ -8,12 +9,11 @@ load_dotenv()
 DATABASE_URL = os.environ["DATABASE_URL"]
 
 OPEN_METEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
-# Historical archive has ~5-day lag; stop 5 days before today for complete days
 END_DATE = (dt.date.today() - dt.timedelta(days=5)).isoformat()
-START_DATE = "2014-01-01"
+DEFAULT_START_DATE = "2014-01-01"
 
 
-def fetch_city_weather(lat, lon, timezone, start_date, end_date):
+def fetch_city_weather(lat, lon, timezone, start_date, end_date, max_retries=4):
     params = {
         "latitude": float(lat),
         "longitude": float(lon),
@@ -34,9 +34,17 @@ def fetch_city_weather(lat, lon, timezone, start_date, end_date):
         "precipitation_unit": "inch",
         "timezone": timezone,
     }
-    resp = requests.get(OPEN_METEO_ARCHIVE_URL, params=params, timeout=60)
-    resp.raise_for_status()
-    return resp.json().get("daily", {})
+    for attempt in range(1, max_retries + 1):
+        resp = requests.get(OPEN_METEO_ARCHIVE_URL, params=params, timeout=60)
+        if resp.status_code == 429:
+            wait_sec = 10 * attempt
+            print(f"  Rate limited (429). Waiting {wait_sec}s before retry {attempt}/{max_retries}...")
+            time.sleep(wait_sec)
+            continue
+        resp.raise_for_status()
+        return resp.json().get("daily", {})
+
+    raise RuntimeError(f"Open-Meteo returned 429 after {max_retries} retries.")
 
 
 with psycopg.connect(DATABASE_URL) as conn:
@@ -46,12 +54,27 @@ with psycopg.connect(DATABASE_URL) as conn:
         )
         cities = cur.fetchall()
 
-        total_rows = 0
-        max_date_loaded = None
+        total_upserted = 0
 
-        for city_id, city_name, lat, lon, tz in cities:
-            print(f"Fetching Open-Meteo weather for {city_name} ({START_DATE} to {END_DATE})...")
-            daily = fetch_city_weather(lat, lon, tz, START_DATE, END_DATE)
+        for idx, (city_id, city_name, lat, lon, tz) in enumerate(cities):
+            # Only fetch missing/recent days instead of re-downloading all 13 years
+            cur.execute(
+                "SELECT MAX(date_key) FROM fact_weather_daily WHERE city_id = %s;",
+                (city_id,),
+            )
+            last_date = cur.fetchone()[0]
+
+            if last_date is None:
+                start_date = DEFAULT_START_DATE
+            else:
+                start_date = (last_date - dt.timedelta(days=7)).isoformat()
+
+            if start_date > END_DATE:
+                print(f"{city_name} is already up to date through {last_date}. Skipping.")
+                continue
+
+            print(f"Fetching Open-Meteo weather for {city_name} ({start_date} to {END_DATE})...")
+            daily = fetch_city_weather(lat, lon, tz, start_date, END_DATE)
             dates = daily.get("time", [])
 
             rows = []
@@ -88,9 +111,17 @@ with psycopg.connect(DATABASE_URL) as conn:
                 """,
                 rows,
             )
-            total_rows += len(rows)
-            if dates and (max_date_loaded is None or dates[-1] > max_date_loaded):
-                max_date_loaded = dates[-1]
+            conn.commit()
+            total_upserted += len(rows)
+            print(f"  Committed {len(rows)} rows for {city_name}.")
+
+            # Be polite to Open-Meteo between cities
+            if idx < len(cities) - 1:
+                time.sleep(3)
+
+        # Record true table totals and max date in etl_metadata
+        cur.execute("SELECT COUNT(*), MAX(date_key) FROM fact_weather_daily;")
+        total_rows, max_date_loaded = cur.fetchone()
 
         cur.execute(
             """
@@ -113,4 +144,4 @@ with psycopg.connect(DATABASE_URL) as conn:
         )
     conn.commit()
 
-print(f"Loaded {total_rows} weather rows across {len(cities)} cities (through {max_date_loaded}).")
+print(f"Done. Upserted {total_upserted} rows this run. Table total: {total_rows} rows (through {max_date_loaded}).")
