@@ -8,10 +8,10 @@ from dotenv import load_dotenv
 load_dotenv()
 DATABASE_URL = os.environ["DATABASE_URL"]
 
-# Cap initial backfill so Neon free-tier storage stays lean
+# Default start date for live cities; LA uses its 2020-2024 historical window
 DEFAULT_START_DATE = "2024-01-01"
 PAGE_SIZE = 5000
-MAX_PAGES_PER_RUN = 10  # Safety cap (up to 50k rows/city per run); raise once verified
+MAX_PAGES_PER_RUN = 10  # Safety cap (up to 50k raw rows/city per run); raise once verified
 
 CITIES = [
     {
@@ -21,6 +21,7 @@ CITIES = [
         "url": "https://www.dallasopendata.com/resource/qv6i-rri7.json",
         "date_field": "date1",
         "cadence": "Weekly (daily feed)",
+        "default_start": DEFAULT_START_DATE,
     },
     {
         "city_id": 2,
@@ -29,6 +30,25 @@ CITIES = [
         "url": "https://data.cityofchicago.org/resource/ijzp-q8t2.json",
         "date_field": "date",
         "cadence": "Weekly (7-day lag)",
+        "default_start": DEFAULT_START_DATE,
+    },
+    {
+        "city_id": 3,
+        "name": "New York",
+        "source_name": "nyc_crime",
+        "url": "https://data.cityofnewyork.us/resource/5uac-w243.json",
+        "date_field": "cmplnt_fr_dt",
+        "cadence": "Quarterly (YTD manual upload)",
+        "default_start": DEFAULT_START_DATE,
+    },
+    {
+        "city_id": 4,
+        "name": "Los Angeles",
+        "source_name": "la_crime",
+        "url": "https://data.lacity.org/resource/2nrs-mtv8.json",
+        "date_field": "date_occ",
+        "cadence": "Static 2020-2024 baseline",
+        "default_start": "2020-01-01",
     },
 ]
 
@@ -95,7 +115,8 @@ def parse_row(city_name, rec):
         loc = rec.get("premise")
         lat, lon = None, None
         arrest, domestic = None, None
-    else:  # Chicago
+
+    elif city_name == "Chicago":
         inc_id = str(rec.get("id")) if rec.get("id") is not None else None
         raw_date = rec.get("date", "")
         inc_date = raw_date[:10] if len(raw_date) >= 10 else None
@@ -107,6 +128,36 @@ def parse_row(city_name, rec):
         lon = rec.get("longitude")
         arrest = rec.get("arrest")
         domestic = rec.get("domestic")
+
+    elif city_name == "New York":
+        inc_id = rec.get("cmplnt_num")
+        raw_date = rec.get("cmplnt_fr_dt", "")
+        inc_date = raw_date[:10] if len(raw_date) >= 10 else None
+        raw_time = rec.get("cmplnt_fr_tm", "")
+        inc_hour = int(raw_time[:2]) if len(raw_time) >= 2 and raw_time[:2].isdigit() else None
+        if inc_hour is not None and not (0 <= inc_hour <= 23):
+            inc_hour = None
+        code = rec.get("ky_cd")
+        desc = rec.get("ofns_desc")
+        loc = rec.get("prem_typ_desc")
+        lat = rec.get("latitude")
+        lon = rec.get("longitude")
+        arrest, domestic = None, None
+
+    else:  # Los Angeles
+        inc_id = rec.get("dr_no")
+        raw_date = rec.get("date_occ", "")
+        inc_date = raw_date[:10] if len(raw_date) >= 10 else None
+        raw_time = str(rec.get("time_occ", "")).zfill(4)
+        inc_hour = int(raw_time[:2]) if len(raw_time) >= 2 and raw_time[:2].isdigit() else None
+        if inc_hour is not None and not (0 <= inc_hour <= 23):
+            inc_hour = None
+        code = rec.get("crm_cd")
+        desc = rec.get("crm_cd_desc")
+        loc = rec.get("premis_desc")
+        lat = rec.get("lat")
+        lon = rec.get("lon")
+        arrest, domestic = None, None
 
     return inc_id, inc_date, inc_hour, code, desc, loc, lat, lon, arrest, domestic
 
@@ -127,7 +178,7 @@ with psycopg.connect(DATABASE_URL) as conn:
                 (city_id,),
             )
             last_date = cur.fetchone()[0]
-            start_iso = DEFAULT_START_DATE if last_date is None else (last_date - dt.timedelta(days=14)).isoformat()
+            start_iso = cfg["default_start"] if last_date is None else (last_date - dt.timedelta(days=14)).isoformat()
 
             print(f"Fetching {city_name} crime incidents from {start_iso}...")
             city_upserted = 0
