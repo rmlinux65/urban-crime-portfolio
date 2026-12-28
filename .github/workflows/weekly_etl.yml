@@ -31,5 +31,5 @@ jobs:
           python seed_date_and_moon.py
           # Add your next scripts here as we build them:
           python load_weather.py
-          # python load_crime.py
+          python load_crime.py
           # python load_response_times.py
