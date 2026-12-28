@@ -89,7 +89,7 @@ def fetch_daily_aggregates(cfg, start_iso):
         )
 
     where_expr = f"{df} >= '{start_iso}T00:00:00'"
-    group_expr = f"date_trunc_ymd({df}), {of}"
+    group_expr = "inc_date, offense_desc"
 
     daily_totals = {}
     offset = 0
@@ -104,7 +104,9 @@ def fetch_daily_aggregates(cfg, start_iso):
             "$offset": offset,
         }
         resp = requests.get(cfg["url"], params=params, timeout=90)
-        resp.raise_for_status()
+        if not resp.ok:
+            print(f"  ERROR {resp.status_code} from {cfg['name']}: {resp.text}")
+            resp.raise_for_status()
         rows = resp.json()
 
         if not rows:
