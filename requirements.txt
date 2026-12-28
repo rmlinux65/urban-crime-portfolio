@@ -1,5 +1,9 @@
-psycopg[binary]
-ephem
-pandas
-requests
-python-dotenv
+# ==============================================================================
+# DEPENDENCIES: urban-crime-portfolio ETL
+# Reason: Lists Python packages required by the GitHub Actions runner and local runs.
+# Outcome: Reproducible installs for HTTP requests, Neon Postgres, lunar math, and .env.
+# ==============================================================================
+requests          # HTTP client for Socrata and Open-Meteo APIs
+psycopg[binary]   # PostgreSQL driver for Neon Serverless connections
+ephem             # Astronomical ephemeris for deterministic moon phases
+python-dotenv     # Loads DATABASE_URL from local .env during development
