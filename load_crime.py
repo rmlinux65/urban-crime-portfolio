@@ -21,18 +21,18 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 # ==============================================================================
 # SECTION 2: GLOBAL CONFIGURATION & CITY REGISTRY
 # Reason: Centralizes tunable settings and city-specific API differences.
-# Outcome: Adding a city or adjusting batch sizes only requires edits here,
-#          rather than modifying the main ETL loop below.
+# Outcome: All four cities share a 2024-01-01 start date for apples-to-apples
+#          comparison while keeping Neon free-tier storage growth controlled.
 # ==============================================================================
-# Starting date used only on the initial load when a live city has no rows yet
+# Shared start date across all four cities (aligns Dallas, Chicago, NYC, and LA)
 DEFAULT_START_DATE = "2024-01-01"
 
 # Records requested per Socrata API call (balanced for throughput vs. timeout risk)
 PAGE_SIZE = 5000
 
 # Safety cap per run: 10 pages * 5,000 rows = max 50,000 raw rows per city per run
-# Reason: Prevents GitHub Actions timeouts and keeps Neon free-tier storage growth controlled
-MAX_PAGES_PER_RUN = 40
+# Reason: Keeps backfill runs gentle on Neon free-tier storage and GitHub Actions runtime
+MAX_PAGES_PER_RUN = 10
 
 # Registry of each city's Socrata endpoint, date column, and metadata settings
 CITIES = [
@@ -69,8 +69,8 @@ CITIES = [
         "source_name": "la_crime",
         "url": "https://data.lacity.org/resource/2nrs-mtv8.json",
         "date_field": "date_occ",
-        "cadence": "Static 2020-2024 baseline",
-        "default_start": "2020-01-01",                                      # Override: LA dataset is a locked 2020-2024 baseline
+        "cadence": "Static 2024 baseline",
+        "default_start": DEFAULT_START_DATE,                                # Aligned to 2024-01-01 (no pre-2024 pull)
     },
 ]
 
@@ -242,8 +242,8 @@ def parse_row(city_name, rec):
 # SECTION 4: MAIN ETL EXECUTION LOOP
 # Reason: Connects to Neon once, warms the offense cache, loops through each city,
 #         pages through Socrata, upserts into fact_crime_incidents, and logs status.
-# Outcome: New and updated crime incidents are saved cleanly with no duplicates,
-#          and etl_metadata reflects current row counts and max dates.
+# Outcome: New and updated crime incidents from 2024-01-01 onward are saved cleanly
+#          with no duplicates, and etl_metadata reflects current row counts and dates.
 # ==============================================================================
 # Context manager ensures the Postgres connection closes cleanly even if an exception occurs
 with psycopg.connect(DATABASE_URL) as conn:
@@ -267,7 +267,7 @@ with psycopg.connect(DATABASE_URL) as conn:
             )
             last_date = cur.fetchone()[0]
 
-            # If empty, start from default_start; otherwise rewind 14 days to catch late-reported/updated rows
+            # If empty, start from default_start (2024-01-01); otherwise rewind 14 days to catch late updates
             start_iso = cfg["default_start"] if last_date is None else (last_date - dt.timedelta(days=14)).isoformat()
 
             print(f"Fetching {city_name} crime incidents from {start_iso}...")
@@ -287,9 +287,8 @@ with psycopg.connect(DATABASE_URL) as conn:
                 for rec in records:
                     inc_id, inc_date, inc_hour, code, desc, loc, lat, lon, arrest, domestic = parse_row(city_name, rec)
 
-                    # Data quality guard: skip records missing an ID/date or outside dim_date's 2014-2026 range
-                    # Prevents foreign-key violations from bad dates (e.g., "1900-01-01")
-                    if not inc_id or not inc_date or inc_date < "2014-01-01" or inc_date > "2026-12-31":
+                    # Data quality guard: keep only valid records inside the shared 2024-01-01 to 2026-12-31 window
+                    if not inc_id or not inc_date or inc_date < DEFAULT_START_DATE or inc_date > "2026-12-31":
                         continue
 
                     # Look up (or insert) the foreign key in dim_offense_map
