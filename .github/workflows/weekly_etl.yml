@@ -1,26 +1,39 @@
+# ==============================================================================
+# WORKFLOW: Weekly Urban Crime ETL
+# Reason: Automates the weekly refresh of the 10-year Dallas vs. Chicago daily
+#         baseline (crime aggregates, weather, date/moon dimensions) in Neon.
+# Outcome: Keeps fact_crime_daily, fact_weather_daily, and etl_metadata current
+#          every Monday morning with manual re-run support via workflow_dispatch.
+# ==============================================================================
 name: Weekly Urban Crime ETL
 
 on:
   schedule:
-    - cron: '17 6 * * 1'          # Every Monday at 6:17 AM (avoids top-of-hour congestion)
+    # Runs every Monday at 6:17 AM Central (offset from top-of-hour traffic)
+    - cron: '17 6 * * 1'
       timezone: 'America/Chicago'
-  workflow_dispatch:              # Enables the manual "Run workflow" button
+  # Enables manual runs from the GitHub Actions tab
+  workflow_dispatch:
 
 jobs:
   load-neon:
     runs-on: ubuntu-latest
     steps:
+      # Step 1: Pull latest repository code and ETL scripts
       - name: Check out repository
         uses: actions/checkout@v4
 
+      # Step 2: Provision Python 3.12 runtime
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
 
+      # Step 3: Install required Python packages
       - name: Install dependencies
-        run: pip install requests psycopg[binary] ephem python-dotenv
+        run: pip install -r requirements.txt
 
+      # Step 4: Execute active 10-year baseline ETL scripts in dependency order
       - name: Run weekly ETL into Neon
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
