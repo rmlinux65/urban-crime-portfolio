@@ -1,40 +1,40 @@
 # ==============================================================================
 # SECTION 1: IMPORTS & ENVIRONMENT SETUP
 # Reason: Load standard Python tools, HTTP/database libraries, and secrets.
-# Outcome: The script can talk to the internet (APIs), Postgres (Neon), and
-#          safely read your DATABASE_URL without hardcoding your password.
+# Outcome: Enables API requests, PostgreSQL (Neon) connections, and secure
+#          reading of DATABASE_URL without hardcoding credentials.
 # ==============================================================================
-import os                      # Lets Python read operating system environment variables (like DATABASE_URL)
-import time                    # Gives us time.sleep() to pause between API calls so we don't get rate-limited
-import datetime as dt          # Date math (e.g., subtracting 14 days from the last loaded date); aliased as 'dt' for brevity
+import os                      # Reads operating system environment variables (e.g., DATABASE_URL)
+import time                    # Provides time.sleep() to pause between API calls and avoid rate limits
+import datetime as dt          # Date math (e.g., subtracting 14 days from the last loaded date); aliased as 'dt'
 import requests                # HTTP library used to send GET requests to Socrata open-data APIs
-import psycopg                 # PostgreSQL driver used to connect to Neon and run SQL commands
-from dotenv import load_dotenv # Helper that reads a local .env file into environment variables when testing on your PC
+import psycopg                 # PostgreSQL driver used to connect to Neon and execute SQL statements
+from dotenv import load_dotenv # Loads variables from a local .env file during local testing
 
-# Load variables from .env (does nothing in GitHub Actions, where secrets are already injected into the environment)
+# Loads variables from .env (no-op in GitHub Actions, where secrets are already injected into the environment)
 load_dotenv()
 
-# Pull the Neon connection string; using [...] crashes immediately with a clear error if the secret is missing
+# Pulls the Neon connection string; using [...] fails fast with a clear error if the secret is missing
 DATABASE_URL = os.environ["DATABASE_URL"]
 
 
 # ==============================================================================
 # SECTION 2: GLOBAL CONFIGURATION & CITY REGISTRY
-# Reason: Centralize tunable knobs and city-specific API differences in one place.
-# Outcome: Adding a city or adjusting batch sizes only requires editing here,
-#          not hunting through the main ETL loop below.
+# Reason: Centralizes tunable settings and city-specific API differences.
+# Outcome: Adding a city or adjusting batch sizes only requires edits here,
+#          rather than modifying the main ETL loop below.
 # ==============================================================================
-# Starting date used only the VERY first time a live city table is empty
+# Starting date used only on the initial load when a live city has no rows yet
 DEFAULT_START_DATE = "2024-01-01"
 
-# Number of records requested per Socrata API call (Socrata's sweet spot for speed vs. timeouts)
+# Records requested per Socrata API call (balanced for throughput vs. timeout risk)
 PAGE_SIZE = 5000
 
 # Safety cap per run: 10 pages * 5,000 rows = max 50,000 raw rows per city per run
-# Reason: Prevents GitHub Actions timeouts and avoids accidentally filling Neon's 1 GB free tier
+# Reason: Prevents GitHub Actions timeouts and keeps Neon free-tier storage growth controlled
 MAX_PAGES_PER_RUN = 10
 
-# List of dictionaries describing each city's unique Socrata endpoint and schema metadata
+# Registry of each city's Socrata endpoint, date column, and metadata settings
 CITIES = [
     {
         "city_id": 1,                                                       # Matches dim_city.city_id in Neon
@@ -77,20 +77,20 @@ CITIES = [
 
 # ==============================================================================
 # SECTION 3: HELPER FUNCTIONS (TRANSFORM & EXTRACT)
-# Reason: Keep each job isolated, readable, and reusable.
-# Outcome: The main loop stays clean while each function handles one specific task.
+# Reason: Keeps each responsibility isolated, readable, and reusable.
+# Outcome: The main loop stays concise while each helper handles one task.
 # ==============================================================================
 
 def classify_offense(desc):
     """
-    Reason: Every city names crimes differently. This maps free-text descriptions
-            into 4 standardized Power BI categories (Violent, Property, Society, Other).
+    Reason: Each city labels crimes differently. This maps free-text descriptions
+            into 4 standardized reporting categories (Violent, Property, Society, Other).
     Outcome: Returns a single string label for dim_offense_map.tier_1_category.
     """
-    # Convert None to "" so .upper() never crashes, then uppercase for case-insensitive matching
+    # Convert None to "" so .upper() never raises an error, then uppercase for case-insensitive matching
     text = (desc or "").upper()
 
-    # Check if any violent-crime keyword appears anywhere in the description
+    # Check violent-crime keywords first
     if any(k in text for k in ("HOMICIDE", "MURDER", "ASSAULT", "BATTERY", "ROBBERY", "RAPE", "SEXUAL", "KIDNAP")):
         return "Violent"
 
@@ -102,54 +102,54 @@ def classify_offense(desc):
     if any(k in text for k in ("NARCOTIC", "DRUG", "WEAPON", "PROSTITUTION", "GAMBLING", "LIQUOR")):
         return "Society"
 
-    # Fallback bucket so no row is ever left uncategorized
+    # Fallback bucket so no record is left uncategorized
     return "Other"
 
 
 def fetch_socrata_page(url, date_field, start_iso, offset):
     """
-    Reason: Download one page (up to 5,000 rows) of crime records starting from start_iso.
+    Reason: Downloads one page (up to PAGE_SIZE rows) of crime records starting from start_iso.
     Outcome: Returns a Python list of dictionaries (one dict per JSON record from the API).
     """
-    # SoQL (Socrata Query Language) filter: only pull rows on or after our incremental start date
+    # SoQL (Socrata Query Language) filter: only pull rows on or after the incremental start date
     where_clause = f"{date_field} >= '{start_iso}T00:00:00'"
 
-    # Build URL query parameters for filtering, deterministic sorting, and pagination
+    # Query parameters for server-side filtering, deterministic sorting, and pagination
     params = {
         "$where": where_clause,          # Server-side date filter
-        "$order": f"{date_field} ASC",   # Sort oldest-to-newest so pagination never skips or duplicates rows
+        "$order": f"{date_field} ASC",   # Sort oldest-to-newest so pagination stays consistent
         "$limit": PAGE_SIZE,             # Max rows to return in this request
-        "$offset": offset,               # Number of rows to skip (0, 5000, 10000, ...)
+        "$offset": offset,               # Rows to skip (0, 5000, 10000, ...)
     }
 
-    # Send HTTP GET request; timeout=60 prevents the script from hanging forever if a city portal stalls
+    # HTTP GET with a 60s timeout so a stalled city portal does not hang the job indefinitely
     resp = requests.get(url, params=params, timeout=60)
 
-    # Immediately raise an exception on HTTP errors (404, 429, 500, etc.) instead of parsing broken JSON
+    # Raise immediately on HTTP errors (404, 429, 500, etc.) instead of parsing invalid responses
     resp.raise_for_status()
 
-    # Decode the JSON response body into a Python list of dicts
+    # Decode the JSON payload into a list of dicts
     return resp.json()
 
 
 def get_or_create_offense(cur, cache, city_id, native_code, native_desc):
     """
-    Reason: Maintain a normalized dimension table (dim_offense_map) without hitting
-            Postgres on every single incident row (which would be very slow).
+    Reason: Maintains the normalized dim_offense_map dimension without issuing a
+            database query on every incident row.
     Outcome: Returns the integer offense_map_id foreign key for fact_crime_incidents.
     """
-    # Guard against NULLs and truncate strings to match VARCHAR(50) and VARCHAR(255) column limits
+    # Guard against NULLs and truncate to match VARCHAR(50) and VARCHAR(255) column limits
     code = (native_code or "UNKNOWN")[:50]
     desc = (native_desc or "UNKNOWN")[:255]
 
-    # Unique natural key for this city's offense combination
+    # Natural key uniquely identifying this city's offense code and description
     key = (city_id, code, desc)
 
-    # FAST PATH: If we already saw this offense during this run, return its ID straight from RAM
+    # Fast path: return cached ID from RAM if already seen during this run
     if key in cache:
         return cache[key]
 
-    # SLOW PATH (only once per new offense): Classify it and insert it into Neon
+    # Slow path (runs once per unseen offense): classify and upsert into Neon
     tier1 = classify_offense(desc)
     tier2 = desc[:60].title()  # Clean Title Case subcategory capped at 60 characters
 
@@ -164,17 +164,17 @@ def get_or_create_offense(cur, cache, city_id, native_code, native_desc):
         (city_id, code, desc, tier1, tier2),
     )
 
-    # Grab the generated (or existing) primary key returned by Postgres
+    # Capture the generated (or existing) primary key returned by Postgres
     offense_id = cur.fetchone()[0]
 
-    # Store it in the in-memory cache so future rows with the same offense skip the DB query
+    # Save to the in-memory cache so subsequent rows skip the DB lookup
     cache[key] = offense_id
     return offense_id
 
 
 def parse_row(city_name, rec):
     """
-    Reason: Each city uses different JSON field names and time formats. This normalizes
+    Reason: Each city uses different JSON field names and timestamp formats. This normalizes
             all four schemas into one uniform 10-field tuple.
     Outcome: Returns (inc_id, inc_date, inc_hour, code, desc, loc, lat, lon, arrest, domestic).
     """
@@ -184,12 +184,12 @@ def parse_row(city_name, rec):
         inc_date = raw_date[:10] if len(raw_date) >= 10 else None               # Slice "YYYY-MM-DD"
         raw_time = rec.get("time1", "")                                         # e.g., "14:35"
         inc_hour = int(raw_time[:2]) if len(raw_time) >= 2 and raw_time[:2].isdigit() else None
-        if inc_hour is not None and not (0 <= inc_hour <= 23):                  # Guard against bad hour values like 24 or 99
+        if inc_hour is not None and not (0 <= inc_hour <= 23):                  # Guard against invalid hours (e.g., 24 or 99)
             inc_hour = None
         code = rec.get("signal") or rec.get("nibrs_code")                       # Fallback to NIBRS code if signal is empty
-        desc = rec.get("offincident") or rec.get("nibrs_crime")                 # Fallback to NIBRS crime description
+        desc = rec.get("offincident") or rec.get("nibrs_crime")                 # Fallback to NIBRS description
         loc = rec.get("premise")                                                # Location type (e.g., "APARTMENT")
-        lat, lon = None, None                                                   # Not parsed here for Dallas
+        lat, lon = None, None                                                   # Not parsed for Dallas
         arrest, domestic = None, None                                           # Not provided in Dallas summary feed
 
     elif city_name == "Chicago":
@@ -240,34 +240,34 @@ def parse_row(city_name, rec):
 
 # ==============================================================================
 # SECTION 4: MAIN ETL EXECUTION LOOP
-# Reason: Connect to Neon once, warm the cache, loop through each city,
-#         page through Socrata, upsert into fact_crime_incidents, and log status.
-# Outcome: Fresh crime incidents are saved cleanly with zero duplicates and
-#          updated row counts/dates recorded in etl_metadata.
+# Reason: Connects to Neon once, warms the offense cache, loops through each city,
+#         pages through Socrata, upserts into fact_crime_incidents, and logs status.
+# Outcome: New and updated crime incidents are saved cleanly with no duplicates,
+#          and etl_metadata reflects current row counts and max dates.
 # ==============================================================================
-# 'with' context manager guarantees the Postgres connection closes cleanly even if an error occurs
+# Context manager ensures the Postgres connection closes cleanly even if an exception occurs
 with psycopg.connect(DATABASE_URL) as conn:
     with conn.cursor() as cur:
-        # Step 4a: Pre-load existing offense mappings from Neon into a Python dict (RAM)
-        # Reason: Avoids re-querying thousands of known offense codes on every run
+        # Step 4a: Pre-load existing offense mappings from Neon into memory
+        # Reason: Avoids re-querying known offense codes on every run
         offense_cache = {}
         cur.execute("SELECT offense_map_id, city_id, native_code, native_desc FROM dim_offense_map;")
         for oid, cid, code, desc in cur.fetchall():
             offense_cache[(cid, code, desc)] = oid
 
-        # Step 4b: Process each city one at a time
+        # Step 4b: Process each city sequentially
         for cfg in CITIES:
             city_id = cfg["city_id"]
             city_name = cfg["name"]
 
-            # Incremental watermark: ask Neon for the newest incident date we already have for this city
+            # Incremental watermark: fetch the newest incident date currently stored for this city
             cur.execute(
                 "SELECT MAX(incident_date) FROM fact_crime_incidents WHERE city_id = %s;",
                 (city_id,),
             )
             last_date = cur.fetchone()[0]
 
-            # If empty, use default_start. Otherwise rewind 14 days to catch late-reported/updated records.
+            # If empty, start from default_start; otherwise rewind 14 days to catch late-reported/updated rows
             start_iso = cfg["default_start"] if last_date is None else (last_date - dt.timedelta(days=14)).isoformat()
 
             print(f"Fetching {city_name} crime incidents from {start_iso}...")
@@ -278,24 +278,24 @@ with psycopg.connect(DATABASE_URL) as conn:
                 offset = page * PAGE_SIZE
                 records = fetch_socrata_page(cfg["url"], cfg["date_field"], start_iso, offset)
 
-                # Stop early if the API returned zero records (we reached the end of available data)
+                # Stop early when the API returns no more rows
                 if not records:
                     break
 
-                # Collect valid transformed rows into a list so we can bulk-insert them in one DB round-trip
+                # Stage valid transformed rows for a single bulk upsert per page
                 batch = []
                 for rec in records:
                     inc_id, inc_date, inc_hour, code, desc, loc, lat, lon, arrest, domestic = parse_row(city_name, rec)
 
                     # Data quality guard: skip records missing an ID/date or outside dim_date's 2014-2026 range
-                    # (Without this, a typo like "1900-01-01" would break the foreign key to dim_date)
+                    # Prevents foreign-key violations from bad dates (e.g., "1900-01-01")
                     if not inc_id or not inc_date or inc_date < "2014-01-01" or inc_date > "2026-12-31":
                         continue
 
-                    # Look up (or create) the foreign key in dim_offense_map
+                    # Look up (or insert) the foreign key in dim_offense_map
                     offense_id = get_or_create_offense(cur, offense_cache, city_id, code, desc)
 
-                    # Append clean tuple matching the exact column order of the INSERT statement below
+                    # Append tuple matching the exact column order of the INSERT statement below
                     batch.append((
                         city_id,
                         str(inc_id)[:100],          # Cap at VARCHAR(100)
@@ -329,20 +329,20 @@ with psycopg.connect(DATABASE_URL) as conn:
                         """,
                         batch,
                     )
-                    # Commit after every page so progress is permanently saved even if a later page times out
+                    # Commit per page so progress is preserved if a later page fails or times out
                     conn.commit()
                     city_upserted += len(batch)
 
                 print(f"  Page {page + 1}: processed {len(records)} raw rows ({city_upserted} upserted so far).")
 
-                # If the API returned fewer than PAGE_SIZE rows, there are no more pages left to fetch
+                # Fewer than PAGE_SIZE rows indicates the end of the dataset
                 if len(records) < PAGE_SIZE:
                     break
 
-                # Polite 1-second pause between pages to avoid tripping Socrata throttling
+                # 1-second pause between pages to avoid triggering Socrata throttling
                 time.sleep(1)
 
-            # Step 4e: Update the audit table (etl_metadata) with true table totals and freshness
+            # Step 4e: Update etl_metadata with current table totals and freshness
             cur.execute(
                 "SELECT COUNT(*), MAX(incident_date) FROM fact_crime_incidents WHERE city_id = %s;",
                 (city_id,),
