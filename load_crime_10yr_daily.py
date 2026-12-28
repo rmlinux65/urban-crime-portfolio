@@ -5,6 +5,7 @@
 # ==============================================================================
 import os
 import time
+import calendar
 import datetime as dt
 import requests
 import psycopg
@@ -23,6 +24,7 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 START_DATE = "2016-01-01"
 END_DATE = "2026-12-31"
 PAGE_SIZE = 5000
+MAX_RETRIES = 4
 
 CITIES = [
     {
@@ -34,6 +36,7 @@ CITIES = [
         "desc_field": "offincident",
         "has_flags": False,
         "use_ymd_cols": True,   # Dallas has native year1, month1, day1 columns
+        "chunk_by": "month",    # Smaller monthly windows prevent Socrata 90s timeouts
         "cadence": "Weekly (daily feed)",
     },
     {
@@ -45,6 +48,7 @@ CITIES = [
         "desc_field": "primary_type",
         "has_flags": True,
         "use_ymd_cols": False,
+        "chunk_by": "year",
         "cadence": "Weekly (7-day lag)",
     },
 ]
@@ -53,7 +57,7 @@ CITIES = [
 # ==============================================================================
 # SECTION 3: HELPER FUNCTIONS
 # Reason: Standardize offense text into 4 categories and query Socrata in
-#         1-year chunks using server-side aggregation (SoQL GROUP BY).
+#         bounded chunks with retry logic to handle slow portal responses.
 # Outcome: Fast, timeout-resistant daily counts per (incident_date, tier_1_category).
 # ==============================================================================
 def classify_offense(desc):
@@ -67,11 +71,33 @@ def classify_offense(desc):
     return "Other"
 
 
+def get_with_retry(url, params, label):
+    """Executes an HTTP GET with retry and backoff for timeouts and 5xx errors."""
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            resp = requests.get(url, params=params, timeout=120)
+            if resp.ok:
+                return resp.json()
+            if resp.status_code in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES:
+                wait = attempt * 5
+                print(f"  HTTP {resp.status_code} on {label}. Retrying in {wait}s ({attempt}/{MAX_RETRIES})...")
+                time.sleep(wait)
+                continue
+            print(f"  ERROR {resp.status_code} from {label}: {resp.text[:1000]}")
+            resp.raise_for_status()
+        except requests.exceptions.RequestException as exc:
+            if attempt >= MAX_RETRIES:
+                raise
+            wait = attempt * 5
+            print(f"  Request error on {label}: {exc}. Retrying in {wait}s ({attempt}/{MAX_RETRIES})...")
+            time.sleep(wait)
+
+
 def fetch_daily_aggregates_window(cfg, win_start, win_end):
     """
     Reason: Pulls pre-aggregated (date, offense_description, count) rows for a
-            bounded date window (<= 1 year). Uses native year1/month1/day1 for
-            Dallas to avoid Socrata date_trunc_ymd() 400 errors.
+            bounded date window (month or year). Uses native year1/month1/day1
+            for Dallas to avoid Socrata date_trunc_ymd() 400 errors.
     Outcome: Returns a dict keyed by (incident_date, tier_1_category) with summed counts.
     """
     df = cfg["date_field"]
@@ -112,11 +138,8 @@ def fetch_daily_aggregates_window(cfg, win_start, win_end):
             "$limit": PAGE_SIZE,
             "$offset": offset,
         }
-        resp = requests.get(cfg["url"], params=params, timeout=90)
-        if not resp.ok:
-            print(f"  ERROR {resp.status_code} from {cfg['name']} ({win_start} to {win_end}): {resp.text[:1000]}")
-            resp.raise_for_status()
-        rows = resp.json()
+        label = f"{cfg['name']} [{win_start}..{win_end}] offset {offset}"
+        rows = get_with_retry(cfg["url"], params, label)
 
         if not rows:
             break
@@ -158,20 +181,32 @@ def fetch_daily_aggregates_window(cfg, win_start, win_end):
     return daily_totals
 
 
-def iter_year_windows(start_iso, end_iso):
-    """Yields (YYYY-MM-DD, YYYY-MM-DD) chunks capped at one calendar year each."""
+def iter_windows(start_iso, end_iso, mode="year"):
+    """Yields (YYYY-MM-DD, YYYY-MM-DD) chunks capped at one month or one year."""
     s = dt.date.fromisoformat(start_iso)
     e = dt.date.fromisoformat(end_iso)
-    for year in range(s.year, e.year + 1):
-        ws = max(s, dt.date(year, 1, 1)).isoformat()
-        we = min(e, dt.date(year, 12, 31)).isoformat()
-        yield ws, we
+    if mode == "month":
+        cur = dt.date(s.year, s.month, 1)
+        while cur <= e:
+            last_day = calendar.monthrange(cur.year, cur.month)[1]
+            ws = max(s, cur).isoformat()
+            we = min(e, dt.date(cur.year, cur.month, last_day)).isoformat()
+            yield ws, we
+            if cur.month == 12:
+                cur = dt.date(cur.year + 1, 1, 1)
+            else:
+                cur = dt.date(cur.year, cur.month + 1, 1)
+    else:
+        for year in range(s.year, e.year + 1):
+            ws = max(s, dt.date(year, 1, 1)).isoformat()
+            we = min(e, dt.date(year, 12, 31)).isoformat()
+            yield ws, we
 
 
 # ==============================================================================
 # SECTION 4: LOAD INTO NEON & UPDATE METADATA
-# Reason: Idempotently upsert daily aggregates year-by-year and commit progress
-#         after each year so nothing is lost on transient network errors.
+# Reason: Idempotently upsert daily aggregates chunk-by-chunk and commit after
+#         each chunk so nothing is lost on transient network errors.
 # Outcome: fact_crime_daily holds a complete 10-year Dallas vs. Chicago baseline.
 # ==============================================================================
 with psycopg.connect(DATABASE_URL) as conn:
@@ -189,9 +224,10 @@ with psycopg.connect(DATABASE_URL) as conn:
                 (last_date - dt.timedelta(days=14)).isoformat(),
             )
 
-            print(f"Loading 10-year daily aggregates for {cfg['name']} from {start_iso} to {END_DATE}...")
+            chunk_mode = cfg.get("chunk_by", "year")
+            print(f"Loading 10-year daily aggregates for {cfg['name']} ({chunk_mode}-chunked) from {start_iso} to {END_DATE}...")
 
-            for ws, we in iter_year_windows(start_iso, END_DATE):
+            for ws, we in iter_windows(start_iso, END_DATE, mode=chunk_mode):
                 daily_totals = fetch_daily_aggregates_window(cfg, ws, we)
                 batch = [
                     (city_id, inc_date, tier1, vals[0], vals[1], vals[2])
@@ -240,7 +276,7 @@ with psycopg.connect(DATABASE_URL) as conn:
                     city_max,
                     cfg["cadence"],
                     city_rows,
-                    "10-year daily Socrata SoQL aggregate (2016-01-01 to present, year-chunked)",
+                    f"10-year daily Socrata SoQL aggregate (2016-01-01 to present, {chunk_mode}-chunked)",
                 ),
             )
             conn.commit()
