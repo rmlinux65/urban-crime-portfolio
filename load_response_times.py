@@ -33,7 +33,7 @@ DEFAULT_START_DATE = "2024-01-01"
 PAGE_SIZE = 5000
 
 # Safety cap per run: 6 pages * 5,000 rows = up to 30,000 dispatched calls per weekly run
-MAX_PAGES_PER_RUN = 6
+MAX_PAGES_PER_RUN = 25
 
 
 # ==============================================================================
