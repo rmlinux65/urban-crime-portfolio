@@ -33,6 +33,7 @@ CITIES = [
         "date_field": "date1",
         "desc_field": "offincident",
         "has_flags": False,
+        "use_ymd_cols": True,   # Dallas has native year1, month1, day1 columns
         "cadence": "Weekly (daily feed)",
     },
     {
@@ -43,6 +44,7 @@ CITIES = [
         "date_field": "date",
         "desc_field": "primary_type",
         "has_flags": True,
+        "use_ymd_cols": False,
         "cadence": "Weekly (7-day lag)",
     },
 ]
@@ -68,13 +70,25 @@ def classify_offense(desc):
 def fetch_daily_aggregates_window(cfg, win_start, win_end):
     """
     Reason: Pulls pre-aggregated (date, offense_description, count) rows for a
-            bounded date window (<= 1 year) so Socrata responds quickly.
+            bounded date window (<= 1 year). Uses native year1/month1/day1 for
+            Dallas to avoid Socrata date_trunc_ymd() 400 errors.
     Outcome: Returns a dict keyed by (incident_date, tier_1_category) with summed counts.
     """
     df = cfg["date_field"]
     of = cfg["desc_field"]
+    use_ymd = cfg.get("use_ymd_cols", False)
 
-    if cfg["has_flags"]:
+    if use_ymd:
+        select_expr = f"year1, month1, day1, {of} AS offense_desc, count(*) AS cnt"
+        group_expr = f"year1, month1, day1, {of}"
+        order_expr = "year1 ASC, month1 ASC, day1 ASC"
+        start_yr = int(win_start[:4])
+        end_yr = int(win_end[:4])
+        where_expr = (
+            f"year1 >= '{start_yr}' AND year1 <= '{end_yr}' "
+            f"AND {df} >= '{win_start}T00:00:00' AND {df} <= '{win_end}T23:59:59'"
+        )
+    elif cfg["has_flags"]:
         select_expr = (
             f"date_trunc_ymd({df}) AS inc_date, "
             f"{of} AS offense_desc, "
@@ -82,19 +96,14 @@ def fetch_daily_aggregates_window(cfg, win_start, win_end):
             f"sum(case(arrest=true, 1, true, 0)) AS arrest_cnt, "
             f"sum(case(domestic=true, 1, true, 0)) AS domestic_cnt"
         )
+        group_expr = f"date_trunc_ymd({df}), {of}"
+        order_expr = f"date_trunc_ymd({df}) ASC"
+        where_expr = f"{df} >= '{win_start}T00:00:00' AND {df} <= '{win_end}T23:59:59'"
     else:
-        select_expr = (
-            f"date_trunc_ymd({df}) AS inc_date, "
-            f"{of} AS offense_desc, "
-            f"count(*) AS cnt"
-        )
-
-    where_expr = (
-        f"{df} >= '{win_start}T00:00:00' AND "
-        f"{df} <= '{win_end}T23:59:59'"
-    )
-    # Use the actual expressions (not aliases) in GROUP BY for Socrata compatibility
-    group_expr = f"date_trunc_ymd({df}), {of}"
+        select_expr = f"date_trunc_ymd({df}) AS inc_date, {of} AS offense_desc, count(*) AS cnt"
+        group_expr = f"date_trunc_ymd({df}), {of}"
+        order_expr = f"date_trunc_ymd({df}) ASC"
+        where_expr = f"{df} >= '{win_start}T00:00:00' AND {df} <= '{win_end}T23:59:59'"
 
     daily_totals = {}
     offset = 0
@@ -104,7 +113,7 @@ def fetch_daily_aggregates_window(cfg, win_start, win_end):
             "$select": select_expr,
             "$where": where_expr,
             "$group": group_expr,
-            "$order": f"date_trunc_ymd({df}) ASC",
+            "$order": order_expr,
             "$limit": PAGE_SIZE,
             "$offset": offset,
         }
@@ -118,8 +127,18 @@ def fetch_daily_aggregates_window(cfg, win_start, win_end):
             break
 
         for r in rows:
-            raw_date = r.get("inc_date", "")
-            inc_date = raw_date[:10] if len(raw_date) >= 10 else None
+            if use_ymd:
+                y, m, d = r.get("year1"), r.get("month1"), r.get("day1")
+                if not (y and m and d):
+                    continue
+                try:
+                    inc_date = f"{int(float(y)):04d}-{int(float(m)):02d}-{int(float(d)):02d}"
+                except ValueError:
+                    continue
+            else:
+                raw_date = r.get("inc_date", "")
+                inc_date = raw_date[:10] if len(raw_date) >= 10 else None
+
             if not inc_date or inc_date < START_DATE or inc_date > END_DATE:
                 continue
 
