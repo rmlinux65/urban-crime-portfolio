@@ -32,7 +32,7 @@ PAGE_SIZE = 5000
 
 # Safety cap per run: 10 pages * 5,000 rows = max 50,000 raw rows per city per run
 # Reason: Prevents GitHub Actions timeouts and keeps Neon free-tier storage growth controlled
-MAX_PAGES_PER_RUN = 10
+MAX_PAGES_PER_RUN = 40
 
 # Registry of each city's Socrata endpoint, date column, and metadata settings
 CITIES = [
