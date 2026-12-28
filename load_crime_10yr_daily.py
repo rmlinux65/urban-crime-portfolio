@@ -35,8 +35,8 @@ CITIES = [
         "date_field": "date1",
         "desc_field": "offincident",
         "has_flags": False,
-        "use_ymd_cols": True,   # Dallas has native year1, month1, day1 columns
-        "chunk_by": "month",    # Smaller monthly windows prevent Socrata 90s timeouts
+        "use_raw_date": True,   # Dallas date1 is text 'YYYY-MM-DD 00:00:00.0000000'
+        "chunk_by": "month",    # Smaller monthly windows prevent Socrata timeouts
         "cadence": "Weekly (daily feed)",
     },
     {
@@ -47,7 +47,7 @@ CITIES = [
         "date_field": "date",
         "desc_field": "primary_type",
         "has_flags": True,
-        "use_ymd_cols": False,
+        "use_raw_date": False,  # Chicago date is a Floating Timestamp
         "chunk_by": "year",
         "cadence": "Weekly (7-day lag)",
     },
@@ -96,20 +96,19 @@ def get_with_retry(url, params, label):
 def fetch_daily_aggregates_window(cfg, win_start, win_end):
     """
     Reason: Pulls pre-aggregated (date, offense_description, count) rows for a
-            bounded date window (month or year). Uses native year1/month1/day1
-            for Dallas to avoid Socrata date_trunc_ymd() 400 errors.
+            bounded date window (month or year). Selects raw date1 directly for
+            Dallas because date1 is a text ISO string ('YYYY-MM-DD 00:00:00.0000000').
     Outcome: Returns a dict keyed by (incident_date, tier_1_category) with summed counts.
     """
     df = cfg["date_field"]
     of = cfg["desc_field"]
-    use_ymd = cfg.get("use_ymd_cols", False)
+    use_raw_date = cfg.get("use_raw_date", False)
 
-    if use_ymd:
-        select_expr = f"year1, month1, day1, {of} AS offense_desc, count(*) AS cnt"
-        group_expr = f"year1, month1, day1, {of}"
-        order_expr = "year1 ASC, month1 ASC, day1 ASC"
-        # Filter directly on date1 using ISO date prefix (works for both text & timestamp)
-        where_expr = f"{df} >= '{win_start}T00:00:00' AND {df} <= '{win_end}T23:59:59'"
+    if use_raw_date:
+        select_expr = f"{df} AS inc_date, {of} AS offense_desc, count(*) AS cnt"
+        group_expr = f"{df}, {of}"
+        order_expr = f"{df} ASC"
+        where_expr = f"{df} >= '{win_start} 00:00:00' AND {df} <= '{win_end} 23:59:59'"
     elif cfg["has_flags"]:
         select_expr = (
             f"date_trunc_ymd({df}) AS inc_date, "
@@ -146,18 +145,8 @@ def fetch_daily_aggregates_window(cfg, win_start, win_end):
             break
 
         for r in rows:
-            if use_ymd:
-                y, m, d = r.get("year1"), r.get("month1"), r.get("day1")
-                if not (y and m and d):
-                    continue
-                try:
-                    inc_date = f"{int(float(y)):04d}-{int(float(m)):02d}-{int(float(d)):02d}"
-                except ValueError:
-                    continue
-            else:
-                raw_date = r.get("inc_date", "")
-                inc_date = raw_date[:10] if len(raw_date) >= 10 else None
-
+            raw_date = r.get("inc_date", "")
+            inc_date = raw_date[:10] if len(raw_date) >= 10 else None
             if not inc_date or inc_date < START_DATE or inc_date > END_DATE:
                 continue
 
