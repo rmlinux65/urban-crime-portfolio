@@ -93,6 +93,9 @@ while cur_date <= END_DATE:
     # ISO weekday: Monday = 1 ... Sunday = 7
     day_of_week = cur_date.isoweekday()
 
+    # Boolean weekend flag required by dim_date.is_weekend (NOT NULL)
+    is_weekend = day_of_week >= 6
+
     # Calendar quarter: 1 (Jan-Mar), 2 (Apr-Jun), 3 (Jul-Sep), 4 (Oct-Dec)
     quarter = (cur_date.month - 1) // 3 + 1
 
@@ -106,6 +109,7 @@ while cur_date <= END_DATE:
         week_start.isoformat(),          # week_start (ISO Monday)
         day_of_week,                     # day_of_week (1=Mon .. 7=Sun)
         cur_date.strftime("%A"),         # day_name (e.g., "Monday")
+        is_weekend,                      # is_weekend (boolean, NOT NULL)
     ))
 
     # Compute corresponding moon metrics for the same date_key
@@ -138,8 +142,8 @@ with psycopg.connect(DATABASE_URL) as conn:
             """
             INSERT INTO dim_date (
                 date_key, year, quarter, month, month_name,
-                week_start, day_of_week, day_name
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                week_start, day_of_week, day_name, is_weekend
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (date_key) DO UPDATE SET
                 year        = EXCLUDED.year,
                 quarter     = EXCLUDED.quarter,
@@ -147,7 +151,8 @@ with psycopg.connect(DATABASE_URL) as conn:
                 month_name  = EXCLUDED.month_name,
                 week_start  = EXCLUDED.week_start,
                 day_of_week = EXCLUDED.day_of_week,
-                day_name    = EXCLUDED.day_name;
+                day_name    = EXCLUDED.day_name,
+                is_weekend  = EXCLUDED.is_weekend;
             """,
             date_rows,
         )
