@@ -21,6 +21,7 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 # Outcome: Produces a clean, apples-to-apples 10-year daily dataset in ~32k rows.
 # ==============================================================================
 START_DATE = "2016-01-01"
+END_DATE = "2026-12-31"
 PAGE_SIZE = 5000
 
 CITIES = [
@@ -49,9 +50,9 @@ CITIES = [
 
 # ==============================================================================
 # SECTION 3: HELPER FUNCTIONS
-# Reason: Standardize offense text into 4 categories and query Socrata with
-#         server-side aggregation (SoQL GROUP BY) to stay fast and lightweight.
-# Outcome: Returns clean daily counts per (incident_date, tier_1_category).
+# Reason: Standardize offense text into 4 categories and query Socrata in
+#         1-year chunks using server-side aggregation (SoQL GROUP BY).
+# Outcome: Fast, timeout-resistant daily counts per (incident_date, tier_1_category).
 # ==============================================================================
 def classify_offense(desc):
     text = (desc or "").upper()
@@ -64,10 +65,10 @@ def classify_offense(desc):
     return "Other"
 
 
-def fetch_daily_aggregates(cfg, start_iso):
+def fetch_daily_aggregates_window(cfg, win_start, win_end):
     """
-    Reason: Pulls pre-aggregated (date, offense_description, count) rows from Socrata
-            instead of downloading millions of raw incident records.
+    Reason: Pulls pre-aggregated (date, offense_description, count) rows for a
+            bounded date window (<= 1 year) so Socrata responds quickly.
     Outcome: Returns a dict keyed by (incident_date, tier_1_category) with summed counts.
     """
     df = cfg["date_field"]
@@ -88,8 +89,12 @@ def fetch_daily_aggregates(cfg, start_iso):
             f"count(*) AS cnt"
         )
 
-    where_expr = f"{df} >= '{start_iso}T00:00:00'"
-    group_expr = "inc_date, offense_desc"
+    where_expr = (
+        f"{df} >= '{win_start}T00:00:00' AND "
+        f"{df} <= '{win_end}T23:59:59'"
+    )
+    # Use the actual expressions (not aliases) in GROUP BY for Socrata compatibility
+    group_expr = f"date_trunc_ymd({df}), {of}"
 
     daily_totals = {}
     offset = 0
@@ -99,13 +104,13 @@ def fetch_daily_aggregates(cfg, start_iso):
             "$select": select_expr,
             "$where": where_expr,
             "$group": group_expr,
-            "$order": "inc_date ASC",
+            "$order": f"date_trunc_ymd({df}) ASC",
             "$limit": PAGE_SIZE,
             "$offset": offset,
         }
         resp = requests.get(cfg["url"], params=params, timeout=90)
         if not resp.ok:
-            print(f"  ERROR {resp.status_code} from {cfg['name']}: {resp.text}")
+            print(f"  ERROR {resp.status_code} from {cfg['name']} ({win_start} to {win_end}): {resp.text[:1000]}")
             resp.raise_for_status()
         rows = resp.json()
 
@@ -115,7 +120,7 @@ def fetch_daily_aggregates(cfg, start_iso):
         for r in rows:
             raw_date = r.get("inc_date", "")
             inc_date = raw_date[:10] if len(raw_date) >= 10 else None
-            if not inc_date or inc_date < START_DATE or inc_date > "2026-12-31":
+            if not inc_date or inc_date < START_DATE or inc_date > END_DATE:
                 continue
 
             tier1 = classify_offense(r.get("offense_desc"))
@@ -130,18 +135,29 @@ def fetch_daily_aggregates(cfg, start_iso):
             daily_totals[key][1] += arrest_cnt
             daily_totals[key][2] += domestic_cnt
 
-        print(f"  {cfg['name']}: fetched {len(rows)} grouped rows at offset {offset}...")
+        print(f"  {cfg['name']} [{win_start}..{win_end}]: fetched {len(rows)} grouped rows (offset {offset})")
         if len(rows) < PAGE_SIZE:
             break
         offset += PAGE_SIZE
-        time.sleep(0.5)
+        time.sleep(0.25)
 
     return daily_totals
 
 
+def iter_year_windows(start_iso, end_iso):
+    """Yields (YYYY-MM-DD, YYYY-MM-DD) chunks capped at one calendar year each."""
+    s = dt.date.fromisoformat(start_iso)
+    e = dt.date.fromisoformat(end_iso)
+    for year in range(s.year, e.year + 1):
+        ws = max(s, dt.date(year, 1, 1)).isoformat()
+        we = min(e, dt.date(year, 12, 31)).isoformat()
+        yield ws, we
+
+
 # ==============================================================================
 # SECTION 4: LOAD INTO NEON & UPDATE METADATA
-# Reason: Idempotently upsert daily aggregates and record status in etl_metadata.
+# Reason: Idempotently upsert daily aggregates year-by-year and commit progress
+#         after each year so nothing is lost on transient network errors.
 # Outcome: fact_crime_daily holds a complete 10-year Dallas vs. Chicago baseline.
 # ==============================================================================
 with psycopg.connect(DATABASE_URL) as conn:
@@ -149,7 +165,6 @@ with psycopg.connect(DATABASE_URL) as conn:
         for cfg in CITIES:
             city_id = cfg["city_id"]
 
-            # Incremental watermark: rewind 14 days on subsequent runs to catch late updates
             cur.execute(
                 "SELECT MAX(incident_date) FROM fact_crime_daily WHERE city_id = %s;",
                 (city_id,),
@@ -160,30 +175,32 @@ with psycopg.connect(DATABASE_URL) as conn:
                 (last_date - dt.timedelta(days=14)).isoformat(),
             )
 
-            print(f"Loading 10-year daily aggregates for {cfg['name']} from {start_iso}...")
-            daily_totals = fetch_daily_aggregates(cfg, start_iso)
+            print(f"Loading 10-year daily aggregates for {cfg['name']} from {start_iso} to {END_DATE}...")
 
-            batch = [
-                (city_id, inc_date, tier1, vals[0], vals[1], vals[2])
-                for (inc_date, tier1), vals in sorted(daily_totals.items())
-            ]
+            for ws, we in iter_year_windows(start_iso, END_DATE):
+                daily_totals = fetch_daily_aggregates_window(cfg, ws, we)
+                batch = [
+                    (city_id, inc_date, tier1, vals[0], vals[1], vals[2])
+                    for (inc_date, tier1), vals in sorted(daily_totals.items())
+                ]
 
-            if batch:
-                cur.executemany(
-                    """
-                    INSERT INTO fact_crime_daily (
-                        city_id, incident_date, tier_1_category,
-                        incident_count, arrest_count, domestic_count
-                    ) VALUES (%s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (city_id, incident_date, tier_1_category) DO UPDATE SET
-                        incident_count = EXCLUDED.incident_count,
-                        arrest_count   = EXCLUDED.arrest_count,
-                        domestic_count = EXCLUDED.domestic_count,
-                        loaded_at_utc  = NOW();
-                    """,
-                    batch,
-                )
-                conn.commit()
+                if batch:
+                    cur.executemany(
+                        """
+                        INSERT INTO fact_crime_daily (
+                            city_id, incident_date, tier_1_category,
+                            incident_count, arrest_count, domestic_count
+                        ) VALUES (%s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (city_id, incident_date, tier_1_category) DO UPDATE SET
+                            incident_count = EXCLUDED.incident_count,
+                            arrest_count   = EXCLUDED.arrest_count,
+                            domestic_count = EXCLUDED.domestic_count,
+                            loaded_at_utc  = NOW();
+                        """,
+                        batch,
+                    )
+                    conn.commit()
+                    print(f"  Committed {len(batch)} daily summary rows for {cfg['name']} ({ws}..{we}).")
 
             cur.execute(
                 "SELECT COUNT(*), MAX(incident_date) FROM fact_crime_daily WHERE city_id = %s;",
@@ -209,7 +226,7 @@ with psycopg.connect(DATABASE_URL) as conn:
                     city_max,
                     cfg["cadence"],
                     city_rows,
-                    "10-year daily Socrata SoQL aggregate (2016-01-01 to present)",
+                    "10-year daily Socrata SoQL aggregate (2016-01-01 to present, year-chunked)",
                 ),
             )
             conn.commit()
